@@ -1,0 +1,114 @@
+version: "3.9"
+
+# ── Mini Perplexity — GEO Research Tool ───────────────────────────────────────
+# Services:
+#   postgres   – search log store (auto-migrated with schema.sql)
+#   backend    – FastAPI gateway  (port 8000)
+#   llm        – vLLM generation  (port 8001) ← REQUIRES GPU
+#   retriever  – HNSW vector search (port 8002) ← REQUIRES GPU
+#   frontend   – Next.js UI       (port 3000)
+#
+# GPU note: llm and retriever use vLLM and need an NVIDIA GPU.
+#   Add `COMPOSE_PROFILES=cpu` to skip GPU services for local frontend/backend dev.
+
+services:
+  # ── Postgres ────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mini_perplexity
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # schema.sql is applied automatically on first container start
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Python backend ──────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/mini_perplexity
+      LLM_SERVICE_URL: http://llm:8001/generate
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── LLM service (vLLM — GPU required) ───────────────────────────────────────
+  llm:
+    build:
+      context: ./services/llm
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MODEL_NAME: ${MODEL_NAME:-openai/gpt-oss-20b}
+      RETRIEVER_URL: http://retriever:8002
+      PORT: "8001"
+      HOST: "0.0.0.0"
+    ports:
+      - "8001:8001"
+    depends_on:
+      - retriever
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # ── Retriever service (vLLM embedding — GPU required) ────────────────────────
+  retriever:
+    build:
+      context: ./services/retriever
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING}
+      AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT}
+      AZURE_VECTOR_CONTAINER: ${AZURE_VECTOR_CONTAINER:-vectorindexes}
+      AZURE_BLOB_PREFIX: ${AZURE_BLOB_PREFIX:-vector-indexes-client1}
+    ports:
+      - "8002:8002"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # ── Next.js frontend ─────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
